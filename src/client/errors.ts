@@ -35,6 +35,8 @@ export function describeError(error: unknown, fallback = DEFAULT_MESSAGE): Error
         "Prnt.sc is not opening new frames right now. You can browse your earlier frames while you wait.",
         10,
       );
+    case "source-paused":
+      return copy("Prnt.sc seems unavailable or has changed.", "Update the app, or try again later.");
     case "timeout":
       return copy("Prnt.sc took too long to answer.", "The source may be busy. Try again in a moment.");
     case "network":

@@ -23,9 +23,22 @@ Preferences rejects versions above 2 and writes 2; every other store accepts
 exactly its own version and nothing else.
 
 Writes are crash-safe: a complete `.tmp` file is promoted over the target and a
-damaged file can be recovered from the `.bak` copy (`persistence/io.rs`). The
+damaged file can be recovered from the `.bak` copy (`persistence/io.rs`). A
+store or journal whose JSON cannot be parsed at all is renamed to
+`<file>.corrupt-<unix-milliseconds>` and the app starts from empty state; the
+moved file is reported once through the `take_storage_notice` command; if
+several stores are damaged in one start, each file is kept but only one is
+reported. The
 transaction journal (`state-transaction.json`) replays or discards an interrupted
 multi-store change on the next start.
+
+### Restore safety snapshots
+
+Before a Restore applies, the current synchronized state is written to
+`restore-snapshot-<unix-milliseconds>.json` in the profile directory; the newest
+three are kept and a failed Restore never removes one. Each file is a plain
+JSON rendering of the same snapshot the Sync protocol carries, kept for manual
+recovery. The app never reads it back automatically.
 
 ## Sync snapshot
 

@@ -1,6 +1,6 @@
 use crate::{error::AppError, sources::prntsc};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use std::{collections::HashSet, fs, path::PathBuf};
+use std::{collections::HashSet, fs, io::Write, path::PathBuf};
 use tauri::{Manager, State};
 
 type Thumbnail = (String, Vec<u8>);
@@ -148,7 +148,11 @@ impl ThumbnailCache {
                 continue;
             }
             let temporary = path.with_extension("tmp");
-            fs::write(&temporary, bytes).map_err(AppError::persistence)?;
+            {
+                let mut file = fs::File::create(&temporary).map_err(AppError::persistence)?;
+                file.write_all(bytes).map_err(AppError::persistence)?;
+                file.sync_all().map_err(AppError::persistence)?;
+            }
             #[cfg(windows)]
             if path.exists() {
                 fs::remove_file(&path).map_err(AppError::persistence)?;

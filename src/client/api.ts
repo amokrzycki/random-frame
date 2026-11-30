@@ -50,6 +50,11 @@ export function getFrameById(
   return receiveFrame("get_frame_by_id", { source, id }, intent);
 }
 
+// The local view is already restored; this only stops native work that is still running.
+export function requestCancelDraw(): void {
+  void invoke("cancel_draw").catch(() => undefined);
+}
+
 // The backend's token bucket refills 3/s; a batch outruns it, so wait out local rate limits instead of failing.
 export async function getThumbnailBlob(id: string, source: string): Promise<Blob> {
   for (let attempt = 0; ; attempt++) {

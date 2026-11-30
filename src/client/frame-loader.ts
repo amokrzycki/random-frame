@@ -1,5 +1,5 @@
 import type { Frame } from "./api.js";
-import { getFrameById, getRandomFrame } from "./api.js";
+import { getFrameById, getRandomFrame, requestCancelDraw } from "./api.js";
 import { elements } from "./elements.js";
 import { blobKey, blobs } from "./frame-cache.js";
 import {
@@ -96,6 +96,7 @@ export function cancelDraw(): boolean {
   setState(viewBeforeDraw);
   finishLoading();
   elements.announcer.textContent = "Draw canceled";
+  requestCancelDraw();
   return true;
 }
 

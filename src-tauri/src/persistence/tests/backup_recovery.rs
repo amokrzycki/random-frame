@@ -78,3 +78,64 @@ fn corrupt_committed_backup_fails_closed_instead_of_exporting_empty_activity(
     assert!(!directory.join("activity-v2.json").exists());
     fs::remove_dir_all(directory).map_err(AppError::persistence)
 }
+
+fn moved_file(directory: &std::path::Path, prefix: &str) -> Result<String, AppError> {
+    for entry in fs::read_dir(directory).map_err(AppError::persistence)? {
+        let name = entry
+            .map_err(AppError::persistence)?
+            .file_name()
+            .to_string_lossy()
+            .into_owned();
+        if name.starts_with(prefix) {
+            return Ok(name);
+        }
+    }
+    Err(AppError::persistence("moved file not found"))
+}
+
+#[test]
+fn corrupt_store_is_renamed_and_defaults_are_returned() -> Result<(), AppError> {
+    let _span = crate::test_support::notice_span();
+    let directory = test_directory("corrupt-store-rename");
+    fs::create_dir_all(&directory).map_err(AppError::persistence)?;
+    let bytes = b"{\"version\":";
+    fs::write(directory.join("history-v3.json"), bytes).map_err(AppError::persistence)?;
+    let store = HistoryStore::new(&directory)?;
+    assert_eq!(store.snapshot().history, Vec::new());
+    let moved = moved_file(&directory, "history-v3.json.corrupt-")?;
+    assert_eq!(
+        fs::read(directory.join(&moved)).map_err(AppError::persistence)?,
+        bytes.to_vec(),
+        "the damaged bytes are kept under the moved name"
+    );
+    assert_eq!(take_corrupt_notice().as_deref(), Some(moved.as_str()));
+    fs::remove_dir_all(directory).map_err(AppError::persistence)
+}
+
+#[test]
+fn corrupt_journal_is_renamed_and_startup_continues() -> Result<(), AppError> {
+    let _span = crate::test_support::notice_span();
+    let directory = test_directory("corrupt-journal-rename");
+    let state = PersistentState::new(&directory)?;
+    state.record_check(1, ExplorationOutcome::Viewed)?;
+    drop(state);
+    let journal = directory.join("state-transaction.json");
+    assert!(journal.exists());
+    let bytes = b"{\"version\":";
+    fs::write(&journal, bytes).map_err(AppError::persistence)?;
+    let state = PersistentState::new(&directory)?;
+    assert_eq!(
+        state.explored.count(),
+        1,
+        "committed stores survive a damaged journal"
+    );
+    assert!(!journal.exists());
+    let moved = moved_file(&directory, "state-transaction.json.corrupt-")?;
+    assert_eq!(
+        fs::read(directory.join(&moved)).map_err(AppError::persistence)?,
+        bytes.to_vec()
+    );
+    assert_eq!(take_corrupt_notice().as_deref(), Some(moved.as_str()));
+    drop(state);
+    fs::remove_dir_all(directory).map_err(AppError::persistence)
+}

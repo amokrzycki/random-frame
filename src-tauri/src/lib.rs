@@ -39,11 +39,24 @@ use std::{
 };
 use sync::{CreateSyncResult, JoinMode, LocalSyncSummary, SyncEngine, SyncError, SyncStatus};
 use tauri::{ipc::Response, Manager, State};
+use tokio::sync::watch;
 
 struct PendingFrame {
     source: String,
     id: String,
     bytes: Arc<Vec<u8>>,
+}
+
+/// Only invalid responses, timeouts and network errors count; one good frame resets the count.
+const SOURCE_FAILURE_LIMIT: u32 = 3;
+const SOURCE_PAUSE_MS: u64 = 60_000;
+const SOURCE_PAUSE_MESSAGE: &str =
+    "Prnt.sc seems unavailable or has changed. Update the app, or try again later.";
+
+#[derive(Default)]
+struct SourceHealth {
+    consecutive: u32,
+    paused_until: Option<std::time::Instant>,
 }
 
 struct AppState {
@@ -63,6 +76,8 @@ struct AppState {
     activity: Arc<ActivityStore>,
     // UI loads one frame at a time; use a keyed cache if concurrent consumers are added.
     pending: Mutex<Option<PendingFrame>>,
+    source_health: Mutex<SourceHealth>,
+    cancel_draw: watch::Sender<u64>,
     _profile_lock: std::fs::File,
 }
 
@@ -83,6 +98,26 @@ pub(crate) fn child_spawn_guard() -> std::sync::MutexGuard<'static, ()> {
 
 impl AppState {
     fn new(data_directory: &Path, app_handle: Option<tauri::AppHandle>) -> Result<Self, AppError> {
+        Self::build(
+            data_directory,
+            |data| Prntsc::new(Arc::clone(data)),
+            app_handle,
+        )
+    }
+
+    #[cfg(test)]
+    fn new_with_test_source(
+        data_directory: &Path,
+        make_source: impl FnOnce(&Arc<PersistentState>) -> Result<Prntsc, AppError>,
+    ) -> Result<Self, AppError> {
+        Self::build(data_directory, make_source, None)
+    }
+
+    fn build(
+        data_directory: &Path,
+        make_source: impl FnOnce(&Arc<PersistentState>) -> Result<Prntsc, AppError>,
+        app_handle: Option<tauri::AppHandle>,
+    ) -> Result<Self, AppError> {
         #[cfg(test)]
         drop(child_spawn_guard());
         std::fs::create_dir_all(data_directory).map_err(AppError::persistence)?;
@@ -99,6 +134,7 @@ impl AppState {
             ))
         })?;
         let data = Arc::new(PersistentState::new(data_directory)?);
+        let prntsc = make_source(&data)?;
         let explored = Arc::clone(&data.explored);
         let activity = Arc::clone(&data.activity);
         let history = Arc::clone(&data.history);
@@ -117,7 +153,7 @@ impl AppState {
             app_handle,
         ));
         Ok(Self {
-            prntsc: Prntsc::new(Arc::clone(&data))?,
+            prntsc,
             nearby: nearby::Nearby::default(),
             data,
             #[cfg(desktop)]
@@ -132,8 +168,65 @@ impl AppState {
             sync,
             activity,
             pending: Mutex::new(None),
+            source_health: Mutex::new(SourceHealth::default()),
+            cancel_draw: watch::channel(0).0,
             _profile_lock: profile_lock,
         })
+    }
+
+    /// The pause error while the shared pause is active; clears an expired pause.
+    fn paused_error(&self) -> Option<AppError> {
+        let mut health = self
+            .source_health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match health.paused_until {
+            Some(until) if until > std::time::Instant::now() => {
+                Some(AppError::new(ErrorKind::SourcePaused, SOURCE_PAUSE_MESSAGE))
+            }
+            _ => {
+                health.paused_until = None;
+                None
+            }
+        }
+    }
+
+    /// Records one bad source response; returns true when it is the failure that pauses.
+    fn note_source_failure(&self) -> bool {
+        let mut health = self
+            .source_health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        health.consecutive += 1;
+        if health.consecutive >= SOURCE_FAILURE_LIMIT {
+            health.consecutive = 0;
+            health.paused_until =
+                Some(std::time::Instant::now() + Duration::from_millis(SOURCE_PAUSE_MS));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reset_source_failures(&self) {
+        self.source_health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .consecutive = 0;
+    }
+
+    #[cfg(test)]
+    fn consecutive_source_failures(&self) -> u32 {
+        self.source_health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .consecutive
+    }
+
+    /// Aborts the running draw; the attempt is abandoned, not counted as a failure.
+    fn request_cancel(&self) {
+        self.cancel_draw
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     async fn flush_before_exit(&self) {
@@ -204,21 +297,49 @@ fn retry_decision(attempt: usize, error: &AppError) -> RetryDecision {
 }
 
 async fn random_frame(source: Source, state: &AppState) -> Result<FetchedFrame, AppError> {
+    if let Some(error) = state.paused_error() {
+        return Err(error);
+    }
+    let mut canceled = state.cancel_draw.subscribe();
     let mut attempt = 0;
     loop {
         let result = match source {
-            Source::Prntsc => state.prntsc.get_random_frame().await,
+            Source::Prntsc => {
+                tokio::select! {
+                    result = state.prntsc.get_random_frame() => result,
+                    _ = canceled.changed() => {
+                        return Err(AppError::invalid_input("Draw canceled"));
+                    }
+                }
+            }
             Source::InternetArchive => Err(AppError::new(
                 ErrorKind::UnavailableSource,
                 "Internet Archive source is not available yet",
             )),
         };
         match result {
-            Ok(frame) => return Ok(frame),
+            Ok(frame) => {
+                state.reset_source_failures();
+                return Ok(frame);
+            }
             Err(error) => match retry_decision(attempt, &error) {
-                RetryDecision::RetryNow => {}
-                RetryDecision::RetryAfter(delay) => tokio::time::sleep(delay).await,
                 RetryDecision::Abort => return Err(error),
+                RetryDecision::RetryNow => state.reset_source_failures(),
+                RetryDecision::RetryAfter(delay) => {
+                    if matches!(
+                        error.kind,
+                        ErrorKind::InvalidResponse | ErrorKind::Timeout | ErrorKind::Network
+                    ) && state.note_source_failure()
+                    {
+                        return Err(AppError::new(ErrorKind::SourcePaused, SOURCE_PAUSE_MESSAGE));
+                    }
+                    tokio::select! {
+                        () = tokio::time::sleep(delay) => {}
+                        _ = canceled.changed() => {
+                            return Err(AppError::invalid_input("Draw canceled"));
+                        }
+                    }
+                }
             },
         }
         attempt += 1;
@@ -235,6 +356,26 @@ async fn get_random_frame(
     let item = frame.item.clone();
     state.store_pending(&mut frame);
     Ok(item)
+}
+
+#[tauri::command]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Tauri command state extractors must be passed by value"
+)]
+fn cancel_draw(state: State<'_, AppState>) {
+    state.request_cancel();
+}
+
+#[derive(Serialize)]
+struct StorageNotice {
+    file: String,
+}
+
+/// Reports once that a damaged store was moved aside at startup, then never again.
+#[tauri::command]
+fn take_storage_notice() -> Option<StorageNotice> {
+    persistence::take_corrupt_notice().map(|file| StorageNotice { file })
 }
 
 #[tauri::command]
@@ -934,6 +1075,26 @@ async fn exit_app(webview: tauri::Webview, state: State<'_, AppState>) -> tauri:
     })
 }
 
+#[cfg(desktop)]
+fn focus_running_window(app: &tauri::AppHandle, _argv: Vec<String>, _cwd: String) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// A failed start has no window to show the error in; a native dialog stands in.
+fn show_start_failure(handle: &tauri::AppHandle, error: &AppError) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+    handle
+        .dialog()
+        .message(error.to_string())
+        .kind(MessageDialogKind::Error)
+        .title("Random Frame")
+        .show(|_| std::process::exit(1));
+}
+
 #[cfg(mobile)]
 #[tauri::mobile_entry_point]
 fn mobile_main() {
@@ -987,7 +1148,11 @@ fn handle_lifecycle(app: &tauri::AppHandle, event: tauri::RunEvent) {
 ///
 /// Returns an error when the HTTP client or Tauri runtime cannot be initialized.
 pub fn run() -> Result<(), Box<dyn Error>> {
-    let builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // A second launch must never reach setup; it raises the running window instead.
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(focus_running_window));
+    let builder = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -1000,7 +1165,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .setup(|app| {
             let data_directory = app.path().app_data_dir()?;
             let handle = app.handle().clone();
-            app.manage(AppState::new(&data_directory, Some(handle.clone()))?);
+            let state = match AppState::new(&data_directory, Some(handle.clone())) {
+                Ok(state) => state,
+                Err(error) => {
+                    // Exit from the dialog callback: the dialog needs the event loop alive.
+                    show_start_failure(&handle, &error);
+                    return Ok(());
+                }
+            };
+            app.manage(state);
             thumbnail_cache::setup(app)?;
             // Background publication starts once state exists; edits made during a
             // mutation, focus/resume or restart retrigger it.
@@ -1023,6 +1196,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             close_nearby,
             record_nearby_history_item,
             get_random_frame,
+            cancel_draw,
+            take_storage_notice,
             get_frame_by_id,
             get_frame_image,
             get_thumbnail_image,
@@ -1303,6 +1478,251 @@ mod startup_guard_tests {
         drop(state);
         std::fs::remove_dir_all(path).map_err(AppError::persistence)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod source_pause_tests {
+    use super::*;
+    use crate::test_support::{application_request, notice_span, ApplicationRequest};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    const PAGE: &str = "<img id='screenshot-image' src='https://i.imgur.com/test.png'>";
+
+    #[derive(Clone)]
+    enum PageReply {
+        Status(&'static str),
+        Good,
+        Hang,
+    }
+
+    struct Fixture {
+        base: String,
+        pages: Arc<AtomicUsize>,
+        server: tokio::task::JoinHandle<()>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl Fixture {
+        async fn start(replies: Vec<PageReply>) -> Result<Self, Box<dyn std::error::Error>> {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?.to_string();
+            let pages = Arc::new(AtomicUsize::new(0));
+            let replies = Arc::new(std::sync::Mutex::new(VecDeque::from(replies)));
+            let release = Arc::new(tokio::sync::Notify::new());
+            let server = {
+                let (pages, replies, release) = (
+                    Arc::clone(&pages),
+                    Arc::clone(&replies),
+                    Arc::clone(&release),
+                );
+                tokio::spawn(async move {
+                    while let Ok((mut stream, _)) = listener.accept().await {
+                        let (pages, replies, release) = (
+                            Arc::clone(&pages),
+                            Arc::clone(&replies),
+                            Arc::clone(&release),
+                        );
+                        tokio::spawn(async move {
+                            let mut request = [0; 2048];
+                            let n = stream.read(&mut request).await.unwrap_or(0);
+                            let text = String::from_utf8_lossy(&request[..n]).into_owned();
+                            let response = match application_request(&text) {
+                                Some((ApplicationRequest::Page, _)) => {
+                                    pages.fetch_add(1, Ordering::SeqCst);
+                                    let reply = {
+                                        let mut queue = replies
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        queue.pop_front().unwrap_or(PageReply::Good)
+                                    };
+                                    match reply {
+                                        PageReply::Status(line) => format!(
+                                            "HTTP/1.1 {line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                        ),
+                                        PageReply::Good => format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PAGE}",
+                                            PAGE.len()
+                                        ),
+                                        PageReply::Hang => {
+                                            release.notified().await;
+                                            return;
+                                        }
+                                    }
+                                }
+                                Some((ApplicationRequest::Asset, _)) => "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc".to_owned(),
+                                None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    .to_owned(),
+                            };
+                            let _ = stream.write_all(response.as_bytes()).await;
+                        });
+                    }
+                })
+            };
+            crate::test_support::probe(&address).await?;
+            Ok(Self {
+                base: format!("http://{address}"),
+                pages,
+                server,
+                release,
+            })
+        }
+
+        fn stop(self) {
+            self.release.notify_waiters();
+            self.server.abort();
+        }
+    }
+
+    fn state_with(directory: &Path, base: String) -> Result<AppState, crate::error::AppError> {
+        AppState::new_with_test_source(directory, move |data| {
+            Prntsc::new(Arc::clone(data)).map(|source| source.with_test_base(base))
+        })
+    }
+
+    #[tokio::test]
+    async fn three_consecutive_bad_responses_pause_and_refuse_the_next_draw(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tests::test_state_directory("circuit-pause");
+        let fixture = Fixture::start(vec![PageReply::Status("502 Bad Gateway"); 8]).await?;
+        let state = state_with(&directory, fixture.base.clone())?;
+        let error = random_frame(Source::Prntsc, &state)
+            .await
+            .err()
+            .ok_or("expected the draw to pause")?;
+        assert_eq!(error.kind, ErrorKind::SourcePaused);
+        assert_eq!(error.message, SOURCE_PAUSE_MESSAGE);
+        assert_eq!(
+            fixture.pages.load(Ordering::SeqCst),
+            3,
+            "the draw stops at the third consecutive bad response"
+        );
+        let refused = random_frame(Source::Prntsc, &state)
+            .await
+            .err()
+            .ok_or("expected a refusal")?;
+        assert_eq!(refused.kind, ErrorKind::SourcePaused);
+        assert_eq!(fixture.pages.load(Ordering::SeqCst), 3);
+        fixture.stop();
+        drop(state);
+        std::fs::remove_dir_all(&directory)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_good_response_resets_the_consecutive_failure_count(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tests::test_state_directory("circuit-reset");
+        let fixture = Fixture::start(vec![
+            PageReply::Status("502 Bad Gateway"),
+            PageReply::Status("502 Bad Gateway"),
+            PageReply::Good,
+            PageReply::Status("502 Bad Gateway"),
+            PageReply::Status("502 Bad Gateway"),
+            PageReply::Status("502 Bad Gateway"),
+        ])
+        .await?;
+        let state = state_with(&directory, fixture.base.clone())?;
+        // Two bad responses, then a good frame: the count starts over.
+        let frame = random_frame(Source::Prntsc, &state).await?;
+        drop(frame);
+        assert_eq!(state.consecutive_source_failures(), 0);
+        let before = fixture.pages.load(Ordering::SeqCst);
+        let error = random_frame(Source::Prntsc, &state)
+            .await
+            .err()
+            .ok_or("expected the second draw to pause")?;
+        assert_eq!(error.kind, ErrorKind::SourcePaused);
+        assert_eq!(fixture.pages.load(Ordering::SeqCst) - before, 3);
+        fixture.stop();
+        drop(state);
+        std::fs::remove_dir_all(&directory)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn forbidden_and_rate_limited_responses_still_abort_without_a_pause(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for status in ["403 Forbidden", "429 Too Many Requests"] {
+            let directory = tests::test_state_directory("circuit-abort");
+            let fixture = Fixture::start(vec![PageReply::Status(status); 8]).await?;
+            let state = state_with(&directory, fixture.base.clone())?;
+            let error = random_frame(Source::Prntsc, &state)
+                .await
+                .err()
+                .ok_or("expected an abort")?;
+            let expected = if status.starts_with("403") {
+                ErrorKind::UpstreamForbidden
+            } else {
+                ErrorKind::UpstreamRateLimited
+            };
+            assert_eq!(error.kind, expected);
+            assert_eq!(fixture.pages.load(Ordering::SeqCst), 1);
+            assert!(state.paused_error().is_none());
+            fixture.stop();
+            drop(state);
+            std::fs::remove_dir_all(&directory)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancel_draw_aborts_the_attempt_without_counting_a_failure(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tests::test_state_directory("cancel-draw");
+        let fixture = Fixture::start(vec![PageReply::Hang]).await?;
+        let state = Arc::new(state_with(&directory, fixture.base.clone())?);
+        let draw = {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move { random_frame(Source::Prntsc, &state).await })
+        };
+        for _ in 0..500 {
+            if fixture.pages.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(fixture.pages.load(Ordering::SeqCst), 1);
+        state.request_cancel();
+        let error = draw.await?.err().ok_or("expected a quiet cancel error")?;
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+        assert_eq!(state.consecutive_source_failures(), 0);
+        assert!(state.paused_error().is_none());
+        fixture.stop();
+        drop(state);
+        std::fs::remove_dir_all(&directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn take_storage_notice_reports_one_moved_file_once() -> Result<(), AppError> {
+        let _span = notice_span();
+        let directory = tests::test_state_directory("storage-notice");
+        std::fs::create_dir_all(&directory).map_err(AppError::persistence)?;
+        let path = directory.join("notice-store.json");
+        std::fs::write(&path, b"{ not json").map_err(AppError::persistence)?;
+        let loaded: u64 = persistence::load_json(&path)?;
+        assert_eq!(loaded, 0);
+        assert!(!path.exists());
+        let notice =
+            take_storage_notice().ok_or_else(|| AppError::persistence("missing notice"))?;
+        assert!(
+            notice.file.starts_with("notice-store.json.corrupt-"),
+            "unexpected notice name: {}",
+            notice.file
+        );
+        assert_eq!(
+            std::fs::read(directory.join(&notice.file)).map_err(AppError::persistence)?,
+            b"{ not json".to_vec()
+        );
+        assert!(take_storage_notice().is_none());
+        std::fs::remove_dir_all(&directory).map_err(AppError::persistence)
     }
 }
 

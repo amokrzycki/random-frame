@@ -88,7 +88,8 @@ before(async () => {
             const index = backend.favorites.findIndex(({ id }) => id === args.item.id);
             if (index < 0) backend.favorites.push(args.item);
             result = libraryOf(backend.favorites);
-          } else throw new Error(`Unexpected command: ${command}`);
+          } else if (command === "cancel_draw") result = null;
+          else throw new Error(`Unexpected command: ${command}`);
           result = structuredClone(result);
           const gate = holds.get(command);
           if (gate) {
@@ -221,6 +222,24 @@ test("busy refresh requests coalesce and complete after cancellation", async () 
   assert.equal(viewer.isFavorite(item("bbb222")), true);
   assert.equal(calls.filter((command) => command === "get_history").length, 1);
   assert.equal(refreshed, 1);
+});
+
+test("cancelling a draw stops native work exactly once and restores the frame", async () => {
+  const draw = hold("get_random_frame");
+  const loading = loader.loadRandom();
+  await draw.entered;
+  assert.equal(loader.cancelDraw(), true);
+  await flush();
+  assert.equal(calls.filter((command) => command === "cancel_draw").length, 1);
+  assert.equal(loader.cancelDraw(), false, "a second cancel has nothing left to stop");
+  await flush();
+  assert.equal(calls.filter((command) => command === "cancel_draw").length, 1);
+  assert.equal(viewer.state.drawing, false);
+  assert.equal(stage.getViewState(), "image");
+  assert.equal(get("announcer").textContent, "Draw canceled");
+  draw.release();
+  await loading;
+  assertShown("aaa111");
 });
 
 for (const operation of ["navigation", "draw"]) {

@@ -1,11 +1,52 @@
 use crate::error::AppError;
 use serde::{de::DeserializeOwned, Serialize};
-use std::{fs, io::Write, path::Path};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+// ponytail: last write wins; report a list if a profile ever starts with several damaged stores.
+static CORRUPT_STORE_NOTICE: Mutex<Option<String>> = Mutex::new(None);
+
+pub(crate) fn take_corrupt_notice() -> Option<String> {
+    CORRUPT_STORE_NOTICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
+fn quarantine_corrupt(path: &Path) -> Result<(), AppError> {
+    let name = path.file_name().map_or_else(
+        || "store".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis());
+    let moved = format!("{name}.corrupt-{stamp}");
+    fs::rename(path, path.with_file_name(&moved)).map_err(AppError::persistence)?;
+    *CORRUPT_STORE_NOTICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(moved);
+    Ok(())
+}
 
 /// Reads canonical JSON first, then a valid `.json.tmp`, then a committed `.json.bak`.
+/// A canonical file that fails JSON parsing is renamed to `<name>.corrupt-<unix-ms>`
+/// and replaced by default state so startup continues.
 pub(crate) fn load_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T, AppError> {
     match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(AppError::persistence),
+        Ok(bytes) => {
+            if let Ok(data) = serde_json::from_slice(&bytes) {
+                Ok(data)
+            } else {
+                quarantine_corrupt(path)?;
+                Ok(T::default())
+            }
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let temporary = path.with_extension("json.tmp");
             match fs::read(&temporary) {

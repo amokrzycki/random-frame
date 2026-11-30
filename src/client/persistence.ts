@@ -33,6 +33,15 @@ export interface ViewingActivity {
   frameViews?: FrameView[];
 }
 
+export interface StorageNotice {
+  file: string;
+}
+
+// One-shot: the backend reports a damaged store file at most once per launch.
+export function takeStorageNotice(): Promise<StorageNotice | null> {
+  return invoke("take_storage_notice");
+}
+
 export function getHistory(): Promise<HistorySnapshot> {
   return invoke("get_history");
 }
