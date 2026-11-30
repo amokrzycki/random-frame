@@ -18,6 +18,10 @@ async function copyHtml() {
         )
         .replace("{{VERSION}}", version)
         .replace("{{STYLES_CSS}}", "styles.css")
+        .replace(
+          "{{SYNC_BASE_URL}}",
+          process.env.RANDOM_FRAME_SYNC_BASE_URL || "the address configured for this build",
+        )
         .replace("{{THEME_JS}}", "theme.js")
         .replace("{{TOOLTIP_JS}}", "tooltip-page.js")
         .replace("{{APP_JS}}", "app.js")

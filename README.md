@@ -54,7 +54,11 @@ Open the image to inspect it in the enlarged view, which follows the same active
 
 ## Download
 
+Random Frame is an independent project, not affiliated with or endorsed by prnt.sc or Lightshot.
+
 Installers for Linux (`.deb`, AppImage) and Windows (NSIS, MSI) are published on the [Releases](https://github.com/amokrzycki/random-frame/releases) page. Installed copies update themselves.
+
+Windows builds are not code-signed for 1.0, so Windows SmartScreen may warn before an unsigned installer runs.
 
 The same release has an Android APK for 64-bit ARM phones (Android 7.0 or newer), `Random-Frame-v<version>-android-arm64.apk`, with its SHA-256 checksum next to it. Allow your browser or file manager to install apps, then open the APK. The Android app does not update itself: install a newer APK over the old one, without uninstalling first. Your history stays on the phone, but it is left out of Android backups, so uninstalling deletes it. Turn on Sync to keep it across devices.
 

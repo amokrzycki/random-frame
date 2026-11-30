@@ -18,19 +18,19 @@ jobs:
     runs-on: ${{ matrix.platform }}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version-file: .nvmrc
           cache: npm
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (branch)
         with:
           toolchain: 1.99.0
           components: clippy, rustfmt
 
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "./src-tauri -> target"
 
@@ -66,13 +66,42 @@ jobs:
       - name: Tauri build
         run: npx tauri build --no-bundle
 
+  audit:
+    permissions:
+      contents: read
+      checks: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Ignored advisories, each with the reason no fixed upgrade is applied here:
+      # - zip (0367, 0368, 0369, 0429, 0545, 0548): only zip 9 fixes them, and zip is
+      #   pulled by tauri-plugin-updater 2.x, the supported line; 3.x is still alpha.
+      # - glib (2024-0429): needs glib 0.20, i.e. gtk 0.20; Tauri 2 pins gtk 0.18.
+      # - curve25519-dalek (2026-0620): the fixed release comes with hpke 0.15, which
+      #   derives different RFC 9180 keys from the same input and would change the
+      #   Sync wire format; deferred to a reviewed crypto change.
+      # - chrono (2026-0543), proc-macro-error (2024-0370), zbus_names (2026-0371),
+      #   zvariant (2026-0370), zvariant_derive (2026-0372): no fixed upgrade exists.
+      - name: Rust security audit
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          working-directory: src-tauri
+          ignore: >-
+            RUSTSEC-2026-0367,RUSTSEC-2026-0368,RUSTSEC-2026-0369,RUSTSEC-2026-0429,
+            RUSTSEC-2026-0545,RUSTSEC-2026-0548,RUSTSEC-2024-0429,RUSTSEC-2026-0620,
+            RUSTSEC-2026-0543,RUSTSEC-2024-0370,RUSTSEC-2026-0371,RUSTSEC-2026-0370,
+            RUSTSEC-2026-0372
+
   sync-server:
     # Fork PRs cannot access the private server repository or its read-only credential.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -86,7 +115,7 @@ jobs:
           fi
 
       - name: Checkout compatible Sync server
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: amokrzycki/random-frame-server
           ref: 4accca2ce8dd18b97bf072e03d42118261e57f9e
@@ -94,16 +123,16 @@ jobs:
           token: ${{ secrets.SYNC_SERVER_READ_TOKEN }}
           persist-credentials: false
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version-file: .nvmrc
           cache: npm
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (branch)
         with:
           toolchain: 1.99.0
 
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "./src-tauri -> target"
 
@@ -128,7 +157,7 @@ jobs:
     runs-on: ubuntu-24.04
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: ./.github/actions/android-setup
 
@@ -152,7 +181,7 @@ jobs:
     runs-on: ubuntu-24.04
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: ./.github/actions/android-setup
 
