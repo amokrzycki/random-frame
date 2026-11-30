@@ -52,6 +52,14 @@ pub(crate) async fn probe(address: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Serializes tests that record and consume the one-slot damaged-store notice, so
+/// parallel test threads cannot consume one another's notice.
+pub(crate) fn notice_span() -> std::sync::MutexGuard<'static, ()> {
+    static SPAN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SPAN.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[test]
 fn recognises_only_application_requests() {
     assert_eq!(

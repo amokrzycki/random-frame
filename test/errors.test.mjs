@@ -39,3 +39,11 @@ test("no-new-frame leaves recovery to the action buttons", () => {
     cooldownSeconds: 0,
   });
 });
+
+test("source-paused tells the reader the source changed and to update", () => {
+  assert.deepEqual(describeError({ kind: "source-paused" }), {
+    title: "Prnt.sc seems unavailable or has changed.",
+    message: "Update the app, or try again later.",
+    cooldownSeconds: 0,
+  });
+});

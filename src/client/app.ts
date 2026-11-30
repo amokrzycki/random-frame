@@ -12,7 +12,7 @@ import { bindHistoryDialogEvents } from "./history-dialog.js";
 import { bindMenu } from "./menu.js";
 import { shouldShowEntryDialog } from "./navigation.js";
 import { bindNearbyEvents } from "./nearby-dialog.js";
-import { getHistory } from "./persistence.js";
+import { getHistory, takeStorageNotice } from "./persistence.js";
 import { getPlatformCapabilities, initializePlatform } from "./platform.js";
 import { bindShortcutsEvents } from "./shortcuts.js";
 import { bindStageEvents, setState, showError, syncControls } from "./stage.js";
@@ -241,7 +241,18 @@ async function start(): Promise<void> {
   await initialize();
 }
 
+async function showStorageNotice(): Promise<void> {
+  try {
+    const notice = await takeStorageNotice();
+    if (notice)
+      toast.error(`Saved data was damaged and has been reset. A copy was kept in the data folder as ${notice.file}.`);
+  } catch {
+    // Best effort: a failed notice must not block or error startup.
+  }
+}
+
 syncControls();
+void showStorageNotice();
 void start();
 
 document.addEventListener("theme-choice", (event) => {

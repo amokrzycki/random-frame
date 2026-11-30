@@ -24,7 +24,7 @@ pub use favorites::{
 pub use history::{HistoryItem, HistorySnapshot, HistoryStore, HistorySyncState, RemovedFrame};
 #[cfg(unix)]
 pub(crate) use io::sync_parent;
-pub(crate) use io::{load_json, promote_json, save_json};
+pub(crate) use io::{load_json, promote_json, save_json, take_corrupt_notice};
 pub use seen::SeenStore;
 
 #[cfg(test)]

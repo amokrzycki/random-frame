@@ -14,10 +14,14 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
 };
 pub type Generation = [u64; 6];
+const RESTORE_SNAPSHOT_KEEP: usize = 3;
+const RESTORE_SNAPSHOT_PREFIX: &str = "restore-snapshot-";
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Transaction {
@@ -294,6 +298,7 @@ impl PersistentState {
                 return Ok(self.generation());
             }
             snapshot::validate_snapshot(target).map_err(AppError::persistence)?;
+            self.write_restore_snapshot()?;
             let tx = Transaction {
                 version: 2,
                 id: operation_id(),
@@ -306,6 +311,47 @@ impl PersistentState {
             save_json(&self.path, &Option::<Transaction>::None)?;
             Ok(self.generation())
         })
+    }
+    /// Keeps a hand-recoverable copy of the synchronized state a Restore replaces. Written
+    /// before any effect applies, so a failed Restore never disturbs the previous snapshot.
+    fn write_restore_snapshot(&self) -> Result<(), AppError> {
+        let current = self.snapshot_unlocked()?;
+        let directory = self
+            .path
+            .parent()
+            .ok_or_else(|| AppError::persistence("Missing profile directory"))?;
+        let mut stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis());
+        let mut name = format!("{RESTORE_SNAPSHOT_PREFIX}{stamp}.json");
+        // Restores within one millisecond still get distinct, monotonic names.
+        while directory.join(&name).exists() {
+            stamp += 1;
+            name = format!("{RESTORE_SNAPSHOT_PREFIX}{stamp}.json");
+        }
+        save_json(&directory.join(&name), &current)?;
+        Self::trim_restore_snapshots(directory)
+    }
+    fn trim_restore_snapshots(directory: &Path) -> Result<(), AppError> {
+        let mut snapshots: Vec<(u128, PathBuf)> = fs::read_dir(directory)
+            .map_err(AppError::persistence)?
+            .filter_map(std::result::Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let name = name.to_str()?;
+                let stamp = name
+                    .strip_prefix(RESTORE_SNAPSHOT_PREFIX)?
+                    .strip_suffix(".json")?
+                    .parse::<u128>()
+                    .ok()?;
+                Some((stamp, entry.path()))
+            })
+            .collect();
+        snapshots.sort_unstable_by_key(|(stamp, _)| *stamp);
+        for (_, path) in snapshots.into_iter().rev().skip(RESTORE_SNAPSHOT_KEEP) {
+            fs::remove_file(path).map_err(AppError::persistence)?;
+        }
+        Ok(())
     }
     fn transact(&self, effects: &SyncSnapshot) -> Result<(), AppError> {
         let current = self.snapshot_unlocked()?;

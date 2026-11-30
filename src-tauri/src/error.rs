@@ -20,7 +20,10 @@ pub enum ErrorKind {
     ImageTooLarge,
     NoNewFrame,
     Persistence,
+    SourcePaused,
 }
+
+const MAX_RETRY_AFTER_MS: u64 = 300_000;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -90,7 +93,8 @@ impl AppError {
                                 .ok()
                             })
                     })
-            });
+            })
+            .map(|ms| ms.min(MAX_RETRY_AFTER_MS));
         error
     }
     pub fn network(error: reqwest::Error) -> Self {
@@ -123,6 +127,15 @@ impl std::error::Error for AppError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_paused_serializes_kebab_case() -> Result<(), serde_json::Error> {
+        assert_eq!(
+            serde_json::to_value(ErrorKind::SourcePaused)?,
+            serde_json::json!("source-paused")
+        );
+        Ok(())
+    }
 
     #[test]
     fn maps_upstream_statuses_without_exposing_internals() {

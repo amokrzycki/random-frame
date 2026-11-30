@@ -22,6 +22,7 @@ pub use parser::is_allowed_image_url;
 
 pub(crate) const MAX_IMAGE_BYTES: usize = 15_000_000;
 const MAX_IMAGE_BYTES_U64: u64 = 15_000_000;
+const MAX_PAGE_BYTES: usize = 1_048_576;
 const USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128 Safari/537.36";
 
@@ -192,7 +193,7 @@ impl Prntsc {
         );
         #[cfg(not(test))]
         let page_url = source_page_url.clone();
-        let page = self
+        let mut page = self
             .client
             .get(&page_url)
             .header("accept", "text/html,application/xhtml+xml")
@@ -203,7 +204,29 @@ impl Prntsc {
         if !page.status().is_success() {
             return Err(AppError::upstream_response("Prnt.sc", &page));
         }
-        let html = page.text().await.map_err(AppError::network)?;
+        let content_type = page
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !content_type.starts_with("text/html") {
+            return Err(AppError::new(
+                ErrorKind::InvalidResponse,
+                "The source page did not return HTML",
+            ));
+        }
+        let mut body: Vec<u8> = Vec::new();
+        while let Some(chunk) = page.chunk().await.map_err(AppError::network)? {
+            if body.len() + chunk.len() > MAX_PAGE_BYTES {
+                return Err(AppError::new(
+                    ErrorKind::InvalidResponse,
+                    "The source page was too large",
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let html = String::from_utf8_lossy(&body).into_owned();
         let media_url = match parser::parse_page(&html) {
             parser::PageOutcome::Image(url) => url,
             parser::PageOutcome::Challenge => {
@@ -393,6 +416,74 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn page_responses_must_be_html_and_bounded() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::test_support::{application_request, probe, ApplicationRequest};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let directory = temp_store_directory("page-policy");
+        let data = Arc::new(PersistentState::new(&directory)?);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?.to_string();
+        let base = format!("http://{address}");
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let count = count.clone();
+                tokio::spawn(async move {
+                    let mut request = [0; 1024];
+                    let n = stream.read(&mut request).await.unwrap_or(0);
+                    let response: Vec<u8> = match application_request(&String::from_utf8_lossy(
+                        &request[..n],
+                    )) {
+                        Some((ApplicationRequest::Page, _)) => {
+                            let seen = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            if seen == 0 {
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope".to_vec()
+                            } else {
+                                let body = vec![b'x'; MAX_PAGE_BYTES + 1];
+                                let mut response = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                )
+                                .into_bytes();
+                                response.extend_from_slice(&body);
+                                response
+                            }
+                        }
+                        Some((ApplicationRequest::Asset, _)) => {
+                            b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc".to_vec()
+                        }
+                        None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    };
+                    let _ = stream.write_all(&response).await;
+                });
+            }
+        });
+        probe(&address).await?;
+        let source = Prntsc::new(data)?.with_test_base(base);
+        let first = source
+            .get_frame("abc123")
+            .await
+            .err()
+            .ok_or("expected a rejection")?;
+        assert_eq!(first.kind, ErrorKind::InvalidResponse);
+        assert_eq!(first.message, "The source page did not return HTML");
+        let second = source
+            .get_frame("abc124")
+            .await
+            .err()
+            .ok_or("expected a rejection")?;
+        assert_eq!(second.kind, ErrorKind::InvalidResponse);
+        assert_eq!(second.message, "The source page was too large");
+        server.abort();
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
     }
 
     #[test]

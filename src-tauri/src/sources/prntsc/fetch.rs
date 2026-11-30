@@ -363,6 +363,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retry_after_is_capped_at_five_minutes() -> Result<(), Box<dyn std::error::Error>> {
+        let directory =
+            std::env::temp_dir().join(format!("nearby-retry-cap-{}", rand::random::<u64>()));
+        let data = Arc::new(crate::persistence::PersistentState::new(&directory)?);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?.to_string();
+        let base = format!("http://{address}");
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = [0; 1024];
+                    let n = stream.read(&mut request).await.unwrap_or(0);
+                    if application_request(&String::from_utf8_lossy(&request[..n])).is_none() {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 9999\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        probe(&address).await?;
+        let source = Prntsc::new(data)?.with_test_base(base);
+        let error = source
+            .raw_frame("abc123", true, false)
+            .await
+            .err()
+            .ok_or("expected a rate limit")?;
+        assert_eq!(error.retry_after_ms, Some(300_000));
+        server.abort();
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[tokio::test]
     #[allow(
         clippy::too_many_lines,
         reason = "One fixture body keeps pause, retry, cooldown and admission transitions together"

@@ -1,4 +1,4 @@
-use super::io::load_json;
+use super::io::{load_json, take_corrupt_notice};
 use super::*;
 use crate::{
     error::AppError,
